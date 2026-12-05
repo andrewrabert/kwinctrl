@@ -93,6 +93,19 @@ kwinctrl \
     -- kioclient exec ~/.local/share/flatpak/exports/share/applications/md.obsidian.Obsidian.desktop
 ```
 
+### As a script interpreter
+
+`--script FILE` reads options from a TOML file, so kwinctrl can be a shebang interpreter (the `#!` line is a TOML comment). Keys are the long option names; flags are booleans; the command to launch is `command`, an array whose items get `~`, `$VAR` and `${VAR}` expanded (an unset variable is an error). Arguments given to the script are appended to `command`.
+
+```toml
+#!/usr/bin/kwinctrl --script
+toggle = true
+center = "initial"
+filter = "md.obsidian.Obsidian"
+process-regex = '^/app/obsidian[\x00 ]'
+command = ["kioclient", "exec", "~/.local/share/flatpak/exports/share/applications/md.obsidian.Obsidian.desktop"]
+```
+
 ### Center and scale the focused window
 
 Resize the currently focused window to 80% of the screen, capping the aspect ratio at 1.6:

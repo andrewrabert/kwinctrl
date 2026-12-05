@@ -1,9 +1,13 @@
 use clap::Parser;
+use std::borrow::Cow;
 use std::fs;
 use std::process::Command;
 use zbus::{Connection, Variant, block_on};
 
-#[derive(Parser, Debug)]
+const DEFAULT_CENTER_DELAY: u64 = 1000;
+
+#[derive(Parser, toml_spanner::Toml, Debug)]
+#[toml(rename_all = "kebab-case", deny_unknown_fields)]
 #[command(
     about = "Utility to launch a window (or raise it, if it was minimized), or to show information about the active window, or to perform other operations with windows in KDE Plasma. It interacts with KWin using KWin scripts and it is compatible with X11 and Wayland.",
     version = env!("KWINCTRL_VERSION"),
@@ -11,6 +15,7 @@ use zbus::{Connection, Variant, block_on};
 )]
 struct Args {
     /// Show information about the active window
+    #[toml(default)]
     #[arg(short = 'i', long = "info-active")]
     info_active: bool,
 
@@ -20,17 +25,19 @@ struct Args {
 
     /// Filter by window title (caption)
     #[arg(short = 'a', long = "filter-alternative")]
-    filter_alt: Option<String>,
+    filter_alternative: Option<String>,
 
     /// Filter by window class using regex pattern
     #[arg(short = 'r', long = "filter-regex")]
     filter_regex: Option<String>,
 
     /// Operate on the currently focused window
+    #[toml(default)]
     #[arg(short = 'F', long = "filter-focused")]
     filter_focused: bool,
 
     /// Also minimize the window if it is already active
+    #[toml(default)]
     #[arg(short = 't', long = "toggle")]
     toggle: bool,
 
@@ -38,8 +45,9 @@ struct Args {
     #[arg(short = 'c', long = "center", num_args = 0..=1, default_missing_value = "always")]
     center: Option<String>,
 
-    /// Delay in ms before centering after launch (default: 1000)
-    #[arg(long = "center-delay", default_value = "1000")]
+    /// Delay in ms before centering after launch
+    #[toml(default = DEFAULT_CENTER_DELAY)]
+    #[arg(long = "center-delay", default_value_t = DEFAULT_CENTER_DELAY)]
     center_delay: u64,
 
     /// Scale factor for center-scale
@@ -75,6 +83,7 @@ struct Args {
     max_height: Option<String>,
 
     /// Command to run if no process is found
+    #[toml(default)]
     #[arg(trailing_var_arg = true)]
     command: Vec<String>,
 
@@ -87,6 +96,7 @@ struct Args {
     process_regex: Option<String>,
 
     /// Only search processes of the current user (requires loginctl)
+    #[toml(default)]
     #[arg(short = 'u', long = "current-user")]
     current_user: bool,
 }
@@ -94,7 +104,7 @@ struct Args {
 #[allow(clippy::too_many_arguments)]
 fn build_script(
     filter: &str,
-    filter_alt: &str,
+    filter_alternative: &str,
     filter_regex: &str,
     toggle: bool,
     center: Option<&str>,
@@ -253,14 +263,14 @@ fn build_script(
                 ),
                 filter_regex = filter_regex,
             )
-        } else if !filter_alt.is_empty() {
+        } else if !filter_alternative.is_empty() {
             format!(
                 concat!(
-                    "var re = new RegExp('{filter_alt}', 'i');",
+                    "var re = new RegExp('{filter_alternative}', 'i');",
                     "for (var i = 0; i < cs.length; i++)",
                     "if (re.exec(cs[i].caption)) m.push(cs[i]);",
                 ),
-                filter_alt = filter_alt,
+                filter_alternative = filter_alternative,
             )
         } else {
             String::new()
@@ -629,7 +639,7 @@ fn is_process_running_regex(re: &regex::Regex, user_filter: Option<&str>) -> boo
 #[allow(clippy::too_many_arguments)]
 fn create_script(
     filter: &str,
-    filter_alt: &str,
+    filter_alternative: &str,
     filter_regex: &str,
     toggle: bool,
     center: Option<&str>,
@@ -645,7 +655,7 @@ fn create_script(
 ) -> Result<tempfile::NamedTempFile, String> {
     let content = build_script(
         filter,
-        filter_alt,
+        filter_alternative,
         filter_regex,
         toggle,
         center,
@@ -665,8 +675,32 @@ fn create_script(
     Ok(file)
 }
 
+/// `kwinctrl --script FILE [ARGS...]` (as invoked by a
+/// `#!/usr/bin/kwinctrl --script` shebang): deserializes Args from the TOML
+/// in FILE (the `#!` line is a TOML comment), expands `~` and `$VAR`/`${VAR}`
+/// in `command` items, and appends ARGS to `command`.
+fn script_args() -> Result<Option<Args>, String> {
+    let mut argv = std::env::args().skip(1);
+    if argv.next().as_deref() != Some("--script") {
+        return Ok(None);
+    }
+    let path = argv.next().ok_or("--script requires a file path")?;
+    let contents = fs::read_to_string(&path).map_err(|e| format!("failed to read {path}: {e}"))?;
+    let mut args: Args = toml_spanner::from_str(&contents).map_err(|e| format!("{path}: {e}"))?;
+    for w in &mut args.command {
+        if let Cow::Owned(s) = shellexpand::full(w).map_err(|e| format!("{path}: {e}"))? {
+            *w = s;
+        }
+    }
+    args.command.extend(argv);
+    Ok(Some(args))
+}
+
 fn main() -> Result<(), String> {
-    let args = Args::parse();
+    let args = match script_args()? {
+        Some(args) => args,
+        None => Args::parse(),
+    };
     let conn = get_connection()?;
 
     if args.info_active {
@@ -674,10 +708,13 @@ fn main() -> Result<(), String> {
     }
 
     let filter = args.filter.as_deref().unwrap_or("");
-    let filter_alt = args.filter_alt.as_deref().unwrap_or("");
+    let filter_alternative = args.filter_alternative.as_deref().unwrap_or("");
     let filter_regex = args.filter_regex.as_deref().unwrap_or("");
 
-    if !args.filter_focused && filter.is_empty() && filter_alt.is_empty() && filter_regex.is_empty()
+    if !args.filter_focused
+        && filter.is_empty()
+        && filter_alternative.is_empty()
+        && filter_regex.is_empty()
     {
         eprintln!(
             "If you want that this program find a window, you need to specify a window filter — either by class (`-f`), by title (`-fa`), by regex (`-fr`), or use `--filter-focused`. More information can be seen if this script is called using the `--help` parameter."
@@ -710,7 +747,7 @@ fn main() -> Result<(), String> {
     let run_script = |center: Option<&str>, toggle: bool| -> Result<(), String> {
         let script_file = create_script(
             filter,
-            filter_alt,
+            filter_alternative,
             filter_regex,
             toggle,
             center,
