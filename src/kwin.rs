@@ -162,12 +162,14 @@ impl Kwin {
         .deserialize::<i32>()?)
     }
 
-    /// Runs and then stops loaded script `id`. Failures of either call are
-    /// ignored.
-    pub fn run_and_stop(&self, id: i32) {
+    /// Runs and then stops loaded script `id`. The script is stopped even
+    /// when running it fails; the run's error is returned in preference to
+    /// the stop's.
+    pub fn run_and_stop(&self, id: i32) -> Result<(), Error> {
         let object = format!("{}{id}", self.api_version.path_prefix);
-        let _ = self.call_script(&object, "run");
-        let _ = self.call_script(&object, "stop");
+        let run = self.call_script(&object, "run");
+        let stop = self.call_script(&object, "stop");
+        run.and(stop)
     }
 
     /// Loads the JavaScript file at `path` as `ww{pid}`, then runs and stops
@@ -177,8 +179,7 @@ impl Kwin {
     /// loads at most one script, so the name cannot collide.
     pub fn run_script(&self, path: &str) -> Result<(), Error> {
         let id = self.load_script(path, &format!("ww{}", std::process::id()))?;
-        self.run_and_stop(id);
-        Ok(())
+        self.run_and_stop(id)
     }
 
     fn call_script(&self, object: &str, method: &str) -> Result<(), Error> {

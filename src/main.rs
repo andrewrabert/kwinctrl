@@ -374,7 +374,7 @@ fn get_active_window_uuid(kwin: &Kwin) -> Result<String, String> {
     let id = kwin
         .load_script(js_path, &format!("ww_info{}", std::process::id()))
         .map_err(|e| e.to_string())?;
-    kwin.run_and_stop(id);
+    kwin.run_and_stop(id).map_err(|e| e.to_string())?;
 
     // Read the script's print() output from journal
     std::thread::sleep(std::time::Duration::from_millis(100));
