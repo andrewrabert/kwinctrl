@@ -4,7 +4,21 @@ use std::fs;
 use std::process::Command;
 use zbus::{Connection, Variant, block_on};
 
+mod kwin;
+use kwin::Kwin;
+
 const DEFAULT_CENTER_DELAY: u64 = 1000;
+
+/// Which KWin script D-Bus layout to use.
+#[derive(Clone, Copy, Debug, Default, clap::ValueEnum, toml_spanner::Toml)]
+#[toml(rename_all = "kebab-case")]
+enum KwinVersion {
+    /// Ask KWin for its version and use that version's layout
+    Auto,
+    /// Assume the newest KWin
+    #[default]
+    Latest,
+}
 
 #[derive(Parser, toml_spanner::Toml, Debug)]
 #[toml(rename_all = "kebab-case", deny_unknown_fields)]
@@ -94,6 +108,11 @@ struct Args {
     /// Regex to match against raw /proc/PID/cmdline (null-separated argv)
     #[arg(long = "process-regex")]
     process_regex: Option<String>,
+
+    /// KWin version to target
+    #[toml(default)]
+    #[arg(long = "kwin-version", value_enum, default_value_t)]
+    kwin_version: KwinVersion,
 
     /// Only search processes of the current user (requires loginctl)
     #[toml(default)]
@@ -328,82 +347,6 @@ fn build_script(
     )
 }
 
-fn get_connection() -> Result<Connection, String> {
-    block_on(Connection::session()).map_err(|e| e.to_string())
-}
-
-fn kwin_support_information(conn: &Connection) -> Result<String, String> {
-    block_on(conn.call_method(
-        Some("org.kde.KWin"),
-        "/KWin",
-        Some("org.kde.KWin"),
-        "supportInformation",
-        &(),
-    ))
-    .map_err(|e| e.to_string())?
-    .body()
-    .deserialize::<String>()
-    .map_err(|e| e.to_string())
-}
-
-fn kwin_load_script(conn: &Connection, path: &str, name: &str) -> Result<i32, String> {
-    block_on(conn.call_method(
-        Some("org.kde.KWin"),
-        "/Scripting",
-        Some("org.kde.kwin.Scripting"),
-        "loadScript",
-        &(path, name),
-    ))
-    .map_err(|e| e.to_string())?
-    .body()
-    .deserialize::<i32>()
-    .map_err(|e| e.to_string())
-}
-
-fn kwin_script_run(conn: &Connection, path: &str, interface: &str) -> Result<(), String> {
-    block_on(conn.call_method(Some("org.kde.KWin"), path, Some(interface), "run", &()))
-        .map_err(|e| e.to_string())?;
-    Ok(())
-}
-
-fn kwin_script_stop(conn: &Connection, path: &str, interface: &str) -> Result<(), String> {
-    block_on(conn.call_method(Some("org.kde.KWin"), path, Some(interface), "stop", &()))
-        .map_err(|e| e.to_string())?;
-    Ok(())
-}
-
-fn get_kwin_version(conn: &Connection) -> Result<String, String> {
-    let support_info = kwin_support_information(conn)?;
-    for line in support_info.lines() {
-        if line.contains("KWin version:") {
-            let parts: Vec<&str> = line.split_whitespace().collect();
-            if parts.len() >= 3 {
-                return Ok(parts[2].to_string());
-            }
-        }
-    }
-    Err("Could not determine KWin version".to_string())
-}
-
-fn parse_version(v: &str) -> Vec<u32> {
-    v.split('.').filter_map(|s| s.parse().ok()).collect()
-}
-
-fn ver_cmp(a: &str, b: &str) -> std::cmp::Ordering {
-    let va = parse_version(a);
-    let vb = parse_version(b);
-    va.cmp(&vb)
-}
-
-fn ver_between(min: &str, actual: &str, max: &str) -> bool {
-    ver_cmp(min, actual) != std::cmp::Ordering::Greater
-        && ver_cmp(actual, max) != std::cmp::Ordering::Greater
-}
-
-fn ver_lt(a: &str, b: &str) -> bool {
-    ver_cmp(a, b) == std::cmp::Ordering::Less
-}
-
 fn format_value(value: &Variant) -> String {
     match value {
         Variant::Str(s) => s.to_string(),
@@ -418,8 +361,8 @@ fn format_value(value: &Variant) -> String {
     }
 }
 
-fn get_active_window_uuid(conn: &Connection) -> Result<String, String> {
-    let marker = format!("kwinctrl_{}", rand::random::<u32>() % 100000);
+fn get_active_window_uuid(kwin: &Kwin) -> Result<String, String> {
+    let marker = format!("kwinctrl_{}", std::process::id());
     let js_file = tempfile::NamedTempFile::new().map_err(|e| e.to_string())?;
     let script = format!(
         "var aw = workspace.activeWindow; if (aw) print('{}:' + aw.internalId);",
@@ -428,11 +371,10 @@ fn get_active_window_uuid(conn: &Connection) -> Result<String, String> {
     fs::write(js_file.path(), script).map_err(|e| e.to_string())?;
 
     let js_path = js_file.path().to_str().ok_or("Invalid temp path")?;
-    let random_name = format!("ww_info{}", rand::random::<u32>() % 10000);
-    let script_id = kwin_load_script(conn, js_path, &random_name)?;
-    let script_path = format!("/Scripting/Script{}", script_id);
-    let _ = kwin_script_run(conn, &script_path, "org.kde.kwin.Script");
-    let _ = kwin_script_stop(conn, &script_path, "org.kde.kwin.Script");
+    let id = kwin
+        .load_script(js_path, &format!("ww_info{}", std::process::id()))
+        .map_err(|e| e.to_string())?;
+    kwin.run_and_stop(id);
 
     // Read the script's print() output from journal
     std::thread::sleep(std::time::Duration::from_millis(100));
@@ -462,17 +404,10 @@ fn get_active_window_uuid(conn: &Connection) -> Result<String, String> {
     Err("Could not get active window UUID from KWin script output".to_string())
 }
 
-fn info_active(conn: &Connection) -> Result<(), String> {
-    let uuid = get_active_window_uuid(conn)?;
+fn info_active(kwin: &Kwin) -> Result<(), String> {
+    let uuid = get_active_window_uuid(kwin)?;
 
-    let reply = block_on(conn.call_method(
-        Some("org.kde.KWin"),
-        "/KWin",
-        Some("org.kde.KWin"),
-        "getWindowInfo",
-        &uuid.as_str(),
-    ))
-    .map_err(|e| e.to_string())?;
+    let reply = kwin.window_info(&uuid).map_err(|e| e.to_string())?;
 
     let body = reply.body();
     let props: std::collections::HashMap<String, Variant> =
@@ -701,10 +636,15 @@ fn main() -> Result<(), String> {
         Some(args) => args,
         None => Args::parse(),
     };
-    let conn = get_connection()?;
+    let conn = block_on(Connection::session()).map_err(|e| e.to_string())?;
+    let api_version = match args.kwin_version {
+        KwinVersion::Latest => kwin::latest_api_version(),
+        KwinVersion::Auto => kwin::detect_api_version(&conn).map_err(|e| e.to_string())?,
+    };
+    let kwin = Kwin::new(conn, api_version);
 
     if args.info_active {
-        return info_active(&conn);
+        return info_active(&kwin);
     }
 
     let filter = args.filter.as_deref().unwrap_or("");
@@ -761,24 +701,8 @@ fn main() -> Result<(), String> {
             args.max_height.as_deref(),
             args.filter_focused,
         )?;
-        let script_path = script_file.path().to_string_lossy();
-
-        let random_name = format!("ww{}", rand::random::<u32>() % 10000);
-
-        let id = kwin_load_script(&conn, &script_path, &random_name)?;
-
-        let kwin_version = get_kwin_version(&conn)?;
-
-        let (script_api_path, dbus_path) = if ver_between("5.21.90", &kwin_version, "5.27.79") {
-            ("org.kde.kwin.Script", format!("/{}", id))
-        } else if ver_lt("5.27.80", &kwin_version) {
-            ("org.kde.kwin.Script", format!("/Scripting/Script{}", id))
-        } else {
-            ("org.kde.kwin.Scripting", format!("/{}", id))
-        };
-
-        let _ = kwin_script_run(&conn, &dbus_path, script_api_path);
-        let _ = kwin_script_stop(&conn, &dbus_path, script_api_path);
+        kwin.run_script(&script_file.path().to_string_lossy())
+            .map_err(|e| e.to_string())?;
         Ok(())
     };
 
@@ -815,19 +739,8 @@ fn main() -> Result<(), String> {
                 args.max_height.as_deref(),
                 true, // filter_focused - operate on active window
             )?;
-            let script_path = script_file.path().to_string_lossy();
-            let random_name = format!("ww{}", rand::random::<u32>() % 10000);
-            let id = kwin_load_script(&conn, &script_path, &random_name)?;
-            let kwin_version = get_kwin_version(&conn)?;
-            let (script_api_path, dbus_path) = if ver_between("5.21.90", &kwin_version, "5.27.79") {
-                ("org.kde.kwin.Script", format!("/{}", id))
-            } else if ver_lt("5.27.80", &kwin_version) {
-                ("org.kde.kwin.Script", format!("/Scripting/Script{}", id))
-            } else {
-                ("org.kde.kwin.Scripting", format!("/{}", id))
-            };
-            let _ = kwin_script_run(&conn, &dbus_path, script_api_path);
-            let _ = kwin_script_stop(&conn, &dbus_path, script_api_path);
+            kwin.run_script(&script_file.path().to_string_lossy())
+                .map_err(|e| e.to_string())?;
         }
     }
 
